@@ -81,7 +81,8 @@ static void settings_load_defaults(void)
 // NVS Read/Write Helpers
 // ============================================================================
 
-static float nvs_get_float(const char *key, float def)
+// Named to avoid clash with ESP-IDF 6.1+ nvs_get_float / nvs_set_float APIs.
+static float settings_nvs_get_f(const char *key, float def)
 {
     int32_t raw = 0;
     if (nvs_get_i32(s_nvs_handle, key, &raw) == ESP_OK) {
@@ -91,7 +92,7 @@ static float nvs_get_float(const char *key, float def)
     return def;
 }
 
-static void nvs_set_float(const char *key, float val)
+static void settings_nvs_set_f(const char *key, float val)
 {
     int32_t raw = (int32_t)(val * 1000.0f);
     nvs_set_i32(s_nvs_handle, key, raw);
@@ -106,12 +107,12 @@ static void settings_load_from_nvs(void)
         return;
     }
 
-    g_settings.p1 = nvs_get_float("p1", PULSE_DEFAULT_P1);
-    g_settings.t  = nvs_get_float("t", PULSE_DEFAULT_T);
-    g_settings.p2 = nvs_get_float("p2", PULSE_DEFAULT_P2);
-    g_settings.p3 = nvs_get_float("p3", PULSE_DEFAULT_P3);
-    g_settings.p4 = nvs_get_float("p4", PULSE_DEFAULT_P4);
-    g_settings.s_value = nvs_get_float("sValue", S_VALUE_DEFAULT);
+    g_settings.p1 = settings_nvs_get_f("p1", PULSE_DEFAULT_P1);
+    g_settings.t  = settings_nvs_get_f("t", PULSE_DEFAULT_T);
+    g_settings.p2 = settings_nvs_get_f("p2", PULSE_DEFAULT_P2);
+    g_settings.p3 = settings_nvs_get_f("p3", PULSE_DEFAULT_P3);
+    g_settings.p4 = settings_nvs_get_f("p4", PULSE_DEFAULT_P4);
+    g_settings.s_value = settings_nvs_get_f("sValue", S_VALUE_DEFAULT);
 
     uint8_t u8val;
     if (nvs_get_u8(s_nvs_handle, "autoMode", &u8val) == ESP_OK) g_settings.auto_mode = u8val;
@@ -176,12 +177,12 @@ static void settings_write_to_nvs(void)
         return;
     }
 
-    nvs_set_float("p1", g_settings.p1);
-    nvs_set_float("t", g_settings.t);
-    nvs_set_float("p2", g_settings.p2);
-    nvs_set_float("p3", g_settings.p3);
-    nvs_set_float("p4", g_settings.p4);
-    nvs_set_float("sValue", g_settings.s_value);
+    settings_nvs_set_f("p1", g_settings.p1);
+    settings_nvs_set_f("t", g_settings.t);
+    settings_nvs_set_f("p2", g_settings.p2);
+    settings_nvs_set_f("p3", g_settings.p3);
+    settings_nvs_set_f("p4", g_settings.p4);
+    settings_nvs_set_f("sValue", g_settings.s_value);
     nvs_set_u8(s_nvs_handle, "autoMode", g_settings.auto_mode);
     nvs_set_u8(s_nvs_handle, "bright", g_settings.brightness);
     nvs_set_u8(s_nvs_handle, "vol", g_settings.volume);

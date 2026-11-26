@@ -11,7 +11,8 @@
  *   - ACK/NAK responses for every write operation
  *   - CRC validation on all incoming packets
  *
- * Safety: BLE CANNOT trigger weld — physical START button required.
+ * Safety: BLE cannot trigger a normal weld — physical START / AUTO contact required.
+ * Debug diagnosis: authenticated CMD may enable continuous-pulse / MOSFET-hold.
  */
 
 #include "ble_serial.h"
@@ -114,8 +115,9 @@ static TaskHandle_t       s_ota_task   = NULL;
 // Staging area for OTA_BEGIN payload — written by BLE callback, read by flush task
 static ble_ota_begin_t    s_ota_begin_payload;
 
-// Forward declaration — defined later in this file
+// Forward declarations
 static int gap_event_cb(struct ble_gap_event *event, void *arg);
+static void ota_queue_reset(void);
 
 // ============================================================================
 // UUIDs (same as V1 — no change needed)
@@ -376,8 +378,7 @@ static int params_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         float new_s  = p->s_x10  / 10.0f;
 
         // Validate ranges — P1 is always required
-        // Use HW floor (1ms), not UI slider min (5ms), because presets
-        // can store values like 3ms for thin materials.
+        // Use HW floor (PULSE_HW_MIN_MS) for BLE validation.
         if (new_p1 < PULSE_HW_MIN_MS || new_p1 > PULSE_MAX_MS) {
             ESP_LOGW(TAG, "P1 out of range: %.1f", new_p1);
             send_nak(BLE_MSG_PARAMS_WRITE, BLE_ERR_INVALID_RANGE);
@@ -877,6 +878,40 @@ static int cmd_access_cb(uint16_t conn_handle, uint16_t attr_handle,
             break;
         }
 
+        case BLE_CMD_CONTINUOUS_PULSE: {
+            // Payload: [0x09, enable(0|1)]
+            if (payload_len < 2) {
+                send_nak(BLE_MSG_CMD, BLE_ERR_INVALID_RANGE);
+                return 0;
+            }
+            bool enable = (payload[1] != 0);
+            if (enable && ota_is_active()) {
+                send_nak(BLE_MSG_CMD, BLE_ERR_BUSY);
+                return 0;
+            }
+            welding_set_continuous_pulse(enable);
+            ESP_LOGI(TAG, "BLE continuous pulse → %s", enable ? "ON" : "OFF");
+            send_ack(BLE_MSG_CMD);
+            break;
+        }
+
+        case BLE_CMD_MOSFET_HOLD: {
+            // Payload: [0x0A, enable(0|1)]
+            if (payload_len < 2) {
+                send_nak(BLE_MSG_CMD, BLE_ERR_INVALID_RANGE);
+                return 0;
+            }
+            bool enable = (payload[1] != 0);
+            if (enable && ota_is_active()) {
+                send_nak(BLE_MSG_CMD, BLE_ERR_BUSY);
+                return 0;
+            }
+            welding_set_mosfet_hold(enable);
+            ESP_LOGI(TAG, "BLE MOSFET hold → %s", enable ? "ON" : "OFF");
+            send_ack(BLE_MSG_CMD);
+            break;
+        }
+
         default:
             ESP_LOGW(TAG, "Unknown CMD sub-command: 0x%02X", sub_cmd);
             send_nak(BLE_MSG_CMD, BLE_ERR_UNKNOWN_CMD);
@@ -943,13 +978,33 @@ static int ota_access_cb(uint16_t conn_handle, uint16_t attr_handle,
                 }
             }
 
+            // Recover from a leftover session so retry works (previous failed/cancelled OTA)
+            if (ota_get_state() != OTA_STATE_IDLE) {
+                ESP_LOGW(TAG, "OTA_BEGIN while active (state=%d) — clearing for retry",
+                         ota_get_state());
+                ota_queue_reset();
+                ota_abort();
+            } else if (ota_is_active()) {
+                // Orphaned pending (cancelled before begin finished)
+                ESP_LOGW(TAG, "OTA_BEGIN with orphaned pending — clearing");
+                ota_queue_reset();
+                ota_request_abort();
+                ota_abort();
+            }
+
+            // Stop diagnosis modes so Core 1 isn't busy pulsing during flash setup
+            welding_diag_stop_all();
+
             // ── CRITICAL: Do NOT call ota_begin() here! ────────────────────
-            // esp_ota_begin() erases the OTA partition which blocks for 5-10s
-            // on a 16MB flash chip, causing BLE supervision timeout → disconnect.
-            // Instead, copy the payload and queue a sentinel for the flush task.
+            // esp_ota_begin() can block; do it on the flush task.
+            // Mark pending immediately so welding locks out before flash starts.
             memcpy(&s_ota_begin_payload, payload, sizeof(ble_ota_begin_t));
+            ota_mark_pending();
 
             if (s_ota_queue) {
+                // Drop any leftover chunks from a previous failed transfer
+                ota_queue_reset();
+
                 ota_q_item_t item;
                 item.seq      = OTA_Q_SEQ_BEGIN;  // Sentinel: "call ota_begin()"
                 item.data_len = 0;
@@ -959,12 +1014,14 @@ static int ota_access_cb(uint16_t conn_handle, uint16_t attr_handle,
                     ui_show_ota_progress(0);
                 } else {
                     ESP_LOGE(TAG, "OTA queue full — cannot queue BEGIN");
+                    ota_abort();
                     ble_ota_ack_t ack = { .status = BLE_OTA_STATUS_BUSY, .progress = 0, .seq = 0 };
                     send_ota_notify(BLE_MSG_OTA_ACK, (const uint8_t *)&ack, sizeof(ack));
                 }
             } else {
                 // No queue — should not happen
                 ESP_LOGE(TAG, "OTA queue not initialized");
+                ota_abort();
                 ble_ota_ack_t ack = { .status = BLE_OTA_STATUS_FLASH_ERR, .progress = 0, .seq = 0 };
                 send_ota_notify(BLE_MSG_OTA_ACK, (const uint8_t *)&ack, sizeof(ack));
             }
@@ -1033,7 +1090,13 @@ static int ota_access_cb(uint16_t conn_handle, uint16_t attr_handle,
 
         case BLE_MSG_OTA_ABORT: {
             ESP_LOGW(TAG, "OTA abort requested by app");
-            ota_abort();
+            ota_queue_reset();
+            // Active session: full teardown. In-flight begin: flag only (begin rolls back).
+            if (ota_get_state() != OTA_STATE_IDLE) {
+                ota_abort();
+            } else {
+                ota_request_abort();
+            }
 
             ble_ota_result_t res = { .result = BLE_OTA_RESULT_ABORTED };
             send_ota_notify(BLE_MSG_OTA_RESULT, (const uint8_t *)&res, sizeof(res));
@@ -1120,8 +1183,16 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             // Abort OTA if in progress (disconnect = restart from scratch)
             if (ota_is_active()) {
                 ESP_LOGW(TAG, "BLE disconnect during OTA — aborting");
-                ota_abort();
+                ota_queue_reset();
+                if (ota_get_state() != OTA_STATE_IDLE) {
+                    ota_abort();
+                } else {
+                    // Begin may still be inside esp_ota_begin() — flag only
+                    ota_request_abort();
+                }
             }
+            // Safety: stop continuous pulse / MOSFET hold when app disconnects
+            welding_diag_stop_all();
             ESP_LOGI(TAG, "BLE client disconnected, re-advertising");
             status_led_set_event(LED_EVT_BLE_DISCONNECTED);
             // Re-start advertising
@@ -1203,6 +1274,14 @@ static void ble_on_sync(void)
 
 #define OTA_ACK_WINDOW 32
 
+/** Drop all queued OTA items (leftover chunks after a failed/cancelled transfer). */
+static void ota_queue_reset(void)
+{
+    if (s_ota_queue) {
+        xQueueReset(s_ota_queue);
+    }
+}
+
 static void ota_flush_task(void *arg)
 {
     ota_q_item_t item;
@@ -1212,8 +1291,15 @@ static void ota_flush_task(void *arg)
 
         // ── Handle OTA_BEGIN sentinel ──────────────────────────────────
         if (item.seq == OTA_Q_SEQ_BEGIN) {
-            ESP_LOGI(TAG, "OTA flush: calling ota_begin() (flash erase — may take seconds)");
+            ESP_LOGI(TAG, "OTA flush: calling ota_begin() (flash setup)");
             uint8_t result = ota_begin(&s_ota_begin_payload);
+
+            // If the app aborted while we were inside esp_ota_begin(), treat as abort
+            if (result == BLE_OTA_STATUS_OK && ota_abort_requested()) {
+                ESP_LOGW(TAG, "OTA begin OK but abort requested — discarding session");
+                ota_abort();
+                result = BLE_OTA_STATUS_ABORT;
+            }
 
             // Send the real ACK/NAK to the app
             ble_ota_ack_t ack = { .status = result, .progress = 0, .seq = 0 };
@@ -1238,6 +1324,11 @@ static void ota_flush_task(void *arg)
                 ESP_LOGE(TAG, "ota_begin() failed: 0x%02X", result);
                 ui_hide_ota_progress();
             }
+            continue;
+        }
+
+        // Discard data chunks if session was aborted / never started
+        if (!ota_is_active()) {
             continue;
         }
 

@@ -268,10 +268,18 @@ void ui_trigger_reboot_countdown(bool is_factory_reset) {
  * on its next cycle, avoiding I2C bus contention and Interrupt WDT crashes.
  */
 void ui_show_ota_progress(uint8_t percent) {
-    ESP_LOGI(TAG, "OTA progress: %u%%", percent);
-    s_ota_overlay = true;
-    s_ota_percent = percent;
-    s_dirty = true;
+    // Only mark dirty on first show or percent change — ota_write_chunk
+    // used to call this every BLE chunk, flooding logs + I2C during flash writes.
+    if (!s_ota_overlay || percent != s_ota_percent) {
+        if (!s_ota_overlay) {
+            ESP_LOGI(TAG, "OTA overlay ON");
+        } else if (percent == 100 || percent % 10 == 0) {
+            ESP_LOGI(TAG, "OTA progress: %u%%", percent);
+        }
+        s_ota_overlay = true;
+        s_ota_percent = percent;
+        s_dirty = true;
+    }
 }
 
 void ui_hide_ota_progress(void) {

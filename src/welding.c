@@ -99,6 +99,11 @@ static bool s_was_ready = false;
 static bool s_low_charge_announced = false;
 static bool s_weak_weld_announced = false;
 
+// Debug / diagnosis modes (controlled via BLE from Android debug builds)
+static bool s_continuous_pulse = false;
+static bool s_mosfet_hold = false;
+static int64_t s_cont_next_fire_us = 0;
+
 // ============================================================================
 // Reset Trigger State (called on preset/parameter changes)
 // ============================================================================
@@ -194,20 +199,30 @@ static float adc_read_voltage(adc_channel_t channel, float multiplier, float cal
 // Welding Pulse Generation
 // ============================================================================
 
-void welding_fire_pulse(void)
+/**
+ * Fire the configured pulse sequence.
+ * @param count_as_weld  If true, increment weld counters and play audio feedback.
+ *                       Diagnostic continuous mode passes false to avoid spam.
+ */
+static void welding_fire_pulse_internal(bool count_as_weld)
 {
     // Safety: refuse to fire if P1 is effectively zero (< 1ms)
-    // NOTE: PULSE_MIN_MS (5ms) is the UI slider minimum, but factory presets
-    // for thin materials (e.g. 0.1mm nickel) may use shorter pulses (3ms).
-    // Using 1ms as the absolute hardware floor.
+    // PULSE_MIN_MS / PULSE_HW_MIN_MS are both 1ms.
     if (g_settings.p1 < 1.0f) {
         ESP_LOGW(TAG, "FIRE aborted: P1=%.1fms is below 1ms minimum", g_settings.p1);
         return;
     }
 
-    ESP_LOGI(TAG, "⚡ FIRING: P1=%.1f T=%.1f P2=%.1f P3=%.1f P4=%.1f ms",
+    // Never fire while MOSFET hold has the output latched high
+    if (s_mosfet_hold) {
+        ESP_LOGW(TAG, "FIRE aborted: MOSFET hold active");
+        return;
+    }
+
+    ESP_LOGI(TAG, "⚡ FIRING: P1=%.1f T=%.1f P2=%.1f P3=%.1f P4=%.1f ms%s",
              g_settings.p1, g_settings.t, g_settings.p2,
-             g_settings.p3, g_settings.p4);
+             g_settings.p3, g_settings.p4,
+             count_as_weld ? "" : " [diag]");
 
     // Snapshot parameters to prevent mid-pulse changes via BLE
     float snap_p1 = g_settings.p1;
@@ -283,17 +298,103 @@ void welding_fire_pulse(void)
     s_v_blank_until_us = s_cooldown_start_us + (int64_t)POST_PULSE_V_BLANK_MS * 1000;
     g_weld_state = WELD_STATE_IDLE;
 
-    // 7. Post-pulse: update counters and feedback
-    settings_increment_weld_count();
-    audio_play_weld_fire();
-    status_led_set_event(LED_EVT_WELD_FIRE);
-    ui_update_weld_state(WELD_STATE_IDLE);
-    ui_update_weld_count(g_settings.session_welds, g_settings.total_welds);
+    // 7. Post-pulse: update counters and feedback (normal welds only)
+    if (count_as_weld) {
+        settings_increment_weld_count();
+        audio_play_weld_fire();
+        status_led_set_event(LED_EVT_WELD_FIRE);
+        ui_update_weld_state(WELD_STATE_IDLE);
+        ui_update_weld_count(g_settings.session_welds, g_settings.total_welds);
 
-    ESP_LOGI(TAG, "⚡ Pulse complete, charger hold-off %dms. Welds: %lu / %lu",
-             POST_PULSE_CHARGE_DELAY_MS,
-             (unsigned long)g_settings.session_welds,
-             (unsigned long)g_settings.total_welds);
+        ESP_LOGI(TAG, "⚡ Pulse complete, charger hold-off %dms. Welds: %lu / %lu",
+                 POST_PULSE_CHARGE_DELAY_MS,
+                 (unsigned long)g_settings.session_welds,
+                 (unsigned long)g_settings.total_welds);
+    } else {
+        ui_update_weld_state(WELD_STATE_IDLE);
+    }
+}
+
+void welding_fire_pulse(void)
+{
+    welding_fire_pulse_internal(true);
+}
+
+// ============================================================================
+// Debug / Diagnosis Modes
+// ============================================================================
+
+void welding_set_mosfet_hold(bool enable)
+{
+    if (enable) {
+        // Mutual exclusion with continuous pulse
+        if (s_continuous_pulse) {
+            s_continuous_pulse = false;
+            s_cont_next_fire_us = 0;
+        }
+
+        // Abort any armed contact wait
+        if (g_weld_state == WELD_STATE_ARMED) {
+            g_weld_state = WELD_STATE_IDLE;
+            ui_update_weld_state(WELD_STATE_IDLE);
+        }
+
+        s_mosfet_hold = true;
+        s_charger_holdoff = false;  // hold takes over charger control
+        charger_gpio_disable();
+        ets_delay_us(CHARGER_SETTLE_US);
+        gpio_set_level(PIN_OUTPUT, 1);
+        ESP_LOGW(TAG, "DIAG: MOSFET driver GPIO HELD ON (PIN_OUTPUT=HIGH)");
+    } else {
+        gpio_set_level(PIN_OUTPUT, 0);
+        s_mosfet_hold = false;
+        // Re-enable charger unless voltage cutoff is active
+        if (!s_charger_cutoff) {
+            charger_gpio_enable();
+        }
+        ESP_LOGI(TAG, "DIAG: MOSFET driver GPIO released (PIN_OUTPUT=LOW)");
+    }
+}
+
+bool welding_is_mosfet_hold(void)
+{
+    return s_mosfet_hold;
+}
+
+void welding_set_continuous_pulse(bool enable)
+{
+    if (enable) {
+        // Mutual exclusion with MOSFET hold
+        if (s_mosfet_hold) {
+            welding_set_mosfet_hold(false);
+        }
+        s_continuous_pulse = true;
+        s_cont_next_fire_us = 0;  // fire immediately on next idle cycle
+        ESP_LOGW(TAG, "DIAG: Continuous pulse ENABLED (P1=%.1f T=%.1f P2=%.1f P3=%.1f P4=%.1f)",
+                 g_settings.p1, g_settings.t, g_settings.p2, g_settings.p3, g_settings.p4);
+    } else {
+        s_continuous_pulse = false;
+        s_cont_next_fire_us = 0;
+        ESP_LOGI(TAG, "DIAG: Continuous pulse disabled");
+    }
+}
+
+bool welding_is_continuous_pulse(void)
+{
+    return s_continuous_pulse;
+}
+
+void welding_diag_stop_all(void)
+{
+    if (s_continuous_pulse || s_mosfet_hold) {
+        ESP_LOGW(TAG, "DIAG: Stopping all diagnostic modes (safety)");
+    }
+    if (s_mosfet_hold) {
+        welding_set_mosfet_hold(false);
+    }
+    if (s_continuous_pulse) {
+        welding_set_continuous_pulse(false);
+    }
 }
 
 // ============================================================================
@@ -451,12 +552,13 @@ void welding_task(void *pvParameters)
             int64_t elapsed_us = esp_timer_get_time() - s_cooldown_start_us;
             if (elapsed_us >= (int64_t)POST_PULSE_CHARGE_DELAY_MS * 1000LL) {
                 // Only re-enable if voltage-based cutoff is NOT active
-                if (!s_charger_cutoff) {
+                // and MOSFET hold is not latching the output
+                if (!s_charger_cutoff && !s_mosfet_hold) {
                     charger_gpio_enable();
                     ESP_LOGI(TAG, "Charger hold-off complete, charger re-enabled");
                 } else {
-                    ESP_LOGI(TAG, "Charger hold-off complete, but cutoff active (%.1fV >= %.1fV)",
-                             cap_v, settings_get_max_voltage());
+                    ESP_LOGI(TAG, "Charger hold-off complete, but cutoff/hold active (%.1fV)",
+                             cap_v);
                 }
                 s_charger_holdoff = false;
                 s_cooldown_start_us = 0;
@@ -475,6 +577,56 @@ void welding_task(void *pvParameters)
                 g_weld_state = WELD_STATE_IDLE;
                 ui_update_weld_state(WELD_STATE_IDLE);
             }
+            // Also suspend diagnostic modes during OTA
+            if (s_continuous_pulse || s_mosfet_hold) {
+                welding_diag_stop_all();
+            }
+            vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        // ==============================================
+        // Debug: MOSFET hold — keep driver GPIO latched HIGH
+        // ==============================================
+        if (s_mosfet_hold) {
+            // Reinforce output high (in case something else cleared it)
+            gpio_set_level(PIN_OUTPUT, 1);
+            // Keep charger disabled while output is held
+            if (charger_gpio_is_on()) {
+                charger_gpio_disable();
+            }
+            // Skip normal trigger / continuous pulse while hold is active
+            vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        // ==============================================
+        // Debug: Continuous pulse — repeat set pulse sequence
+        // ==============================================
+        if (s_continuous_pulse) {
+            // Disarm AUTO wait if somehow armed
+            if (g_weld_state == WELD_STATE_ARMED) {
+                g_weld_state = WELD_STATE_IDLE;
+                ui_update_weld_state(WELD_STATE_IDLE);
+            }
+
+            if (g_weld_state == WELD_STATE_IDLE) {
+                int64_t now = esp_timer_get_time();
+                if (s_cont_next_fire_us == 0 || now >= s_cont_next_fire_us) {
+                    // Allow continuous pulsing even under low voltage so GPIO timing
+                    // can be scoped without a full charge. Still refuse on protection fault.
+                    weld_status_t snap = weld_status_snapshot();
+                    if (!snap.protection_fault) {
+                        welding_fire_pulse_internal(false);
+                        s_cont_next_fire_us = esp_timer_get_time() +
+                            (int64_t)CONTINUOUS_PULSE_GAP_MS * 1000LL;
+                    } else {
+                        // Back off while faulted so we don't spin the log
+                        s_cont_next_fire_us = now + 500000LL; // 500ms
+                    }
+                }
+            }
+            // Skip normal MAN/AUTO triggers while continuous pulse is active
             vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(10));
             continue;
         }
@@ -649,8 +801,8 @@ void adc_task(void *pvParameters)
                      v_cap, settings_get_max_voltage());
         } else if (s_charger_cutoff && v_cap <= settings_get_full_voltage()) {
             s_charger_cutoff = false;
-            // Only re-enable if not in pulse hold-off
-            if (!s_charger_holdoff) {
+            // Only re-enable if not in pulse hold-off and MOSFET hold is off
+            if (!s_charger_holdoff && !s_mosfet_hold) {
                 charger_gpio_enable();
                 ESP_LOGI(TAG, "CHARGE RESUME: %.2fV <= %.1fV — charger enabled",
                          v_cap, settings_get_full_voltage());

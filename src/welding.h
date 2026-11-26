@@ -98,4 +98,26 @@ const char* welding_state_str(weld_state_t state);
  */
 bool welding_is_charging(void);
 
+/**
+ * Debug / diagnosis: continuously repeat the configured pulse sequence (P1/T/P2/…).
+ * Mutually exclusive with MOSFET hold. Does not increment weld counters or play audio.
+ * Auto-stops on BLE disconnect via welding_diag_stop_all().
+ */
+void welding_set_continuous_pulse(bool enable);
+bool welding_is_continuous_pulse(void);
+
+/**
+ * Debug / diagnosis: force PIN_OUTPUT (MOSFET driver) HIGH continuously.
+ * Disables charger while held. Mutually exclusive with continuous pulse.
+ * Auto-stops on BLE disconnect via welding_diag_stop_all().
+ */
+void welding_set_mosfet_hold(bool enable);
+bool welding_is_mosfet_hold(void);
+
+/**
+ * Stop all diagnostic modes (continuous pulse + MOSFET hold).
+ * Called on BLE disconnect for safety.
+ */
+void welding_diag_stop_all(void);
+
 #endif // WELDING_H

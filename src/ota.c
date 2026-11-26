@@ -35,12 +35,18 @@ static uint32_t          s_received    = 0;
 static uint16_t          s_expected_seq = 0;
 static uint8_t           s_expected_sha256[32];
 
+// BEGIN queued but esp_ota_begin() not finished yet — lock out welding early
+static volatile bool     s_pending     = false;
+// Set by BLE task while Core 1 may be inside esp_ota_begin(); begin checks on exit
+static volatile bool     s_abort_req   = false;
+
 // Running SHA-256 context for validation
 static mbedtls_sha256_context s_sha256_ctx;
 
 // Progress logging: track last logged percentage across ota_write_chunk calls.
 // Reset in ota_begin() so a second OTA in the same power cycle logs correctly.
 static uint8_t s_last_logged_pct = 0;
+static uint8_t s_last_ui_pct = 0xFF;
 
 // ============================================================================
 // Public: Init — rollback check
@@ -72,10 +78,19 @@ void ota_init(void)
 
 uint8_t ota_begin(const ble_ota_begin_t *begin)
 {
+    // Recover from a stuck ERROR / leftover session so a retry can proceed
+    if (s_state == OTA_STATE_ERROR || s_abort_req) {
+        ESP_LOGW(TAG, "OTA begin: clearing leftover state=%d abort=%d", s_state, s_abort_req);
+        ota_abort();
+    }
+
     if (s_state != OTA_STATE_IDLE) {
-        ESP_LOGW(TAG, "OTA already in progress");
+        ESP_LOGW(TAG, "OTA already in progress (state=%d)", s_state);
+        s_pending = false;
         return BLE_OTA_STATUS_BUSY;
     }
+
+    s_abort_req = false;
 
     // ── Hardware compatibility check (defense-in-depth) ─────────────────
     // Reject firmware intended for a different board/display/audio config.
@@ -85,6 +100,7 @@ uint8_t ota_begin(const ble_ota_begin_t *begin)
         ESP_LOGE(TAG, "HW mismatch! incoming=0x%08lx device=0x%08lx",
                  (unsigned long)begin->hw_compat_id,
                  (unsigned long)HW_DESCRIPTOR.hw_compat_id);
+        s_pending = false;
         return BLE_OTA_STATUS_HW_MISMATCH;
     }
 
@@ -92,6 +108,7 @@ uint8_t ota_begin(const ble_ota_begin_t *begin)
     s_update_partition = esp_ota_get_next_update_partition(NULL);
     if (s_update_partition == NULL) {
         ESP_LOGE(TAG, "No OTA partition available");
+        s_pending = false;
         return BLE_OTA_STATUS_FLASH_ERR;
     }
 
@@ -100,11 +117,13 @@ uint8_t ota_begin(const ble_ota_begin_t *begin)
         ESP_LOGE(TAG, "Firmware too large: %lu > partition %lu",
                  (unsigned long)begin->total_size,
                  (unsigned long)s_update_partition->size);
+        s_pending = false;
         return BLE_OTA_STATUS_TOO_LARGE;
     }
 
     if (begin->total_size == 0) {
         ESP_LOGE(TAG, "Firmware size is 0");
+        s_pending = false;
         return BLE_OTA_STATUS_FLASH_ERR;
     }
 
@@ -118,7 +137,20 @@ uint8_t ota_begin(const ble_ota_begin_t *begin)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
         s_update_partition = NULL;
+        s_pending = false;
         return BLE_OTA_STATUS_FLASH_ERR;
+    }
+
+    // Abort may have been requested while we were blocked in esp_ota_begin()
+    if (s_abort_req) {
+        ESP_LOGW(TAG, "OTA begin completed but abort was requested — rolling back");
+        esp_ota_abort(s_ota_handle);
+        s_ota_handle = 0;
+        s_update_partition = NULL;
+        s_pending = false;
+        s_abort_req = false;
+        s_state = OTA_STATE_IDLE;
+        return BLE_OTA_STATUS_ABORT;
     }
 
     // Store expected hash and size
@@ -132,7 +164,9 @@ uint8_t ota_begin(const ble_ota_begin_t *begin)
     mbedtls_sha256_starts(&s_sha256_ctx, 0); // 0 = SHA-256 (not SHA-224)
 
     s_state = OTA_STATE_RECEIVING;
+    s_pending = false;
     s_last_logged_pct = 0;
+    s_last_ui_pct = 0xFF;
 
     // Signal LED driver for OTA mode (cyan breathing)
     status_led_set_event(LED_EVT_OTA_ACTIVE);
@@ -191,10 +225,14 @@ uint8_t ota_write_chunk(uint16_t seq, const uint8_t *data, uint16_t data_len)
     s_received += data_len;
     s_expected_seq++;
 
-    // Update display progress
+    // Update display / LED only when the percent value changes (avoids
+    // hammering the LCD I2C bus while SPI flash cache is disabled).
     uint8_t progress = (uint8_t)((uint64_t)s_received * 100 / s_total_size);
-    ui_show_ota_progress(progress);
-    status_led_set_ota_progress(progress);
+    if (progress != s_last_ui_pct) {
+        s_last_ui_pct = progress;
+        ui_show_ota_progress(progress);
+        status_led_set_ota_progress(progress);
+    }
 
     // Log every 10% (s_last_logged_pct is reset in ota_begin)
     if (progress / 10 != s_last_logged_pct / 10) {
@@ -276,26 +314,57 @@ uint8_t ota_finish(void)
 
 void ota_abort(void)
 {
-    if (s_state == OTA_STATE_IDLE) return;
+    if (s_state == OTA_STATE_IDLE && !s_pending && s_ota_handle == 0) {
+        s_abort_req = false;
+        return;
+    }
 
-    ESP_LOGW(TAG, "OTA aborted (state=%d, received=%lu/%lu)",
-             s_state, (unsigned long)s_received, (unsigned long)s_total_size);
+    ESP_LOGW(TAG, "OTA aborted (state=%d, pending=%d, received=%lu/%lu)",
+             s_state, s_pending, (unsigned long)s_received, (unsigned long)s_total_size);
 
     if (s_ota_handle != 0) {
         esp_ota_abort(s_ota_handle);
         s_ota_handle = 0;
     }
 
-    mbedtls_sha256_free(&s_sha256_ctx);
+    // Only free SHA context if we started hashing (RECEIVING or later)
+    if (s_state == OTA_STATE_RECEIVING || s_state == OTA_STATE_VALIDATING ||
+        s_state == OTA_STATE_ERROR) {
+        mbedtls_sha256_free(&s_sha256_ctx);
+    }
 
     s_update_partition = NULL;
     s_total_size  = 0;
     s_received    = 0;
     s_expected_seq = 0;
+    s_pending     = false;
+    s_abort_req   = false;
     s_state = OTA_STATE_IDLE;
 
     // Hide OTA overlay on display
     ui_hide_ota_progress();
+}
+
+void ota_mark_pending(void)
+{
+    s_pending = true;
+    s_abort_req = false;
+}
+
+void ota_request_abort(void)
+{
+    s_abort_req = true;
+    // Active session (past begin): tear down now.
+    // Pending begin still inside esp_ota_begin(): leave s_abort_req set —
+    // ota_begin() will roll back the handle when it returns.
+    if (s_state != OTA_STATE_IDLE && s_ota_handle != 0) {
+        ota_abort();
+    }
+}
+
+bool ota_abort_requested(void)
+{
+    return s_abort_req;
 }
 
 // ============================================================================
@@ -315,5 +384,5 @@ uint8_t ota_get_progress(void)
 
 bool ota_is_active(void)
 {
-    return s_state != OTA_STATE_IDLE;
+    return s_state != OTA_STATE_IDLE || s_pending;
 }

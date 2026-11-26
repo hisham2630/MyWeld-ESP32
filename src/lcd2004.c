@@ -32,11 +32,30 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #include <stdio.h>
 #include <string.h>
 
 static const char *TAG = "lcd2004";
+
+// Serialize all HD44780/I2C access — concurrent writes (or flash-cache stalls
+// mid-nibble during OTA) corrupt the display into garbage characters.
+static SemaphoreHandle_t s_lcd_mutex = NULL;
+
+static void lcd_lock(void)
+{
+    if (s_lcd_mutex) {
+        xSemaphoreTake(s_lcd_mutex, pdMS_TO_TICKS(500));
+    }
+}
+
+static void lcd_unlock(void)
+{
+    if (s_lcd_mutex) {
+        xSemaphoreGive(s_lcd_mutex);
+    }
+}
 
 // HD44780 commands
 #define LCD_CMD_CLEAR       0x01
@@ -173,8 +192,14 @@ static int64_t s_stng_last_activity = 0;
 
 static esp_err_t lcd_i2c_write_byte(uint8_t data) {
     uint8_t buf = data | (s_backlight ? LCD_BL : 0);
-    return i2c_master_write_to_device(LCD_I2C_NUM, LCD_I2C_ADDR,
-                                       &buf, 1, pdMS_TO_TICKS(100));
+    // Retry once — flash-cache stalls during OTA can drop a single I2C byte
+    esp_err_t err = i2c_master_write_to_device(LCD_I2C_NUM, LCD_I2C_ADDR,
+                                               &buf, 1, pdMS_TO_TICKS(100));
+    if (err != ESP_OK) {
+        err = i2c_master_write_to_device(LCD_I2C_NUM, LCD_I2C_ADDR,
+                                         &buf, 1, pdMS_TO_TICKS(100));
+    }
+    return err;
 }
 
 static void lcd_pulse_enable(uint8_t data) {
@@ -207,6 +232,8 @@ static void lcd_data(uint8_t ch) {
 // ============================================================================
 
 void lcd2004_init(void) {
+    s_lcd_mutex = xSemaphoreCreateMutex();
+
     // Initialize I2C
     i2c_config_t i2c_cfg = {
         .mode             = I2C_MODE_MASTER,
@@ -315,33 +342,49 @@ static void lcd2004_show_splash(void) {
 }
 
 void lcd2004_clear(void) {
+    lcd_lock();
     lcd_command(LCD_CMD_CLEAR);
+    lcd_unlock();
+    // CLEAR needs >1.52ms before the next command
     vTaskDelay(pdMS_TO_TICKS(2));
 }
 
 void lcd2004_set_cursor(uint8_t row, uint8_t col) {
     if (row > 3) row = 3;
     if (col > 19) col = 19;
+    lcd_lock();
     lcd_command(LCD_CMD_SET_DDRAM | (ROW_ADDR[row] + col));
+    lcd_unlock();
 }
 
 void lcd2004_print(const char *text) {
+    lcd_lock();
     while (*text) {
         lcd_data((uint8_t)*text++);
     }
+    lcd_unlock();
 }
 
 void lcd2004_print_row(uint8_t row, const char *text) {
-    lcd2004_set_cursor(row, 0);
-    // Pad to 20 chars to clear any previous content
+    // Entire row under one lock so a cursor+20 chars never interleaves
+    // with another writer (or a torn transaction after flash stall).
     char buf[21];
     snprintf(buf, sizeof(buf), "%-20.20s", text);
-    lcd2004_print(buf);
+
+    if (row > 3) row = 3;
+    lcd_lock();
+    lcd_command(LCD_CMD_SET_DDRAM | (ROW_ADDR[row] + 0));
+    for (int i = 0; i < 20; i++) {
+        lcd_data((uint8_t)buf[i]);
+    }
+    lcd_unlock();
 }
 
 void lcd2004_backlight(bool on) {
     s_backlight = on;
+    lcd_lock();
     lcd_i2c_write_byte(0);  // Refresh backlight state
+    lcd_unlock();
 }
 
 // ============================================================================
@@ -812,19 +855,42 @@ static void lcd_update_task(void *pvParams) {
     (void)pvParams;
     ESP_LOGI(TAG, "lcd_update_task running — 4Hz refresh + encoder");
 
+    bool ota_was_active = false;
+
     while (1) {
         // ── OTA mode: skip ALL normal logic, only render OTA overlay ──
         if (ui_stub_is_ota_active()) {
+            // Leave settings/edit UI so we never mix badge/dashboard with OTA
+            if (s_screen != LCD_SCREEN_MAIN) {
+                s_screen = LCD_SCREEN_MAIN;
+                s_enc_mode = LCD_ENC_NAV;
+                s_enc_focus = -1;
+            }
+
             // Drain (discard) any encoder events during OTA
             encoder_event_t discard;
             while (encoder_poll(&discard)) { /* ignore */ }
 
-            // Only redraw when percentage actually changes (avoids flicker)
-            if (ui_stub_is_dirty()) {
-                ui_stub_refresh_display();
+            // First frame of OTA: hard-clear to wipe any torn dashboard/badge
+            // glyphs left by an I2C glitch when flash cache stalled mid-write.
+            if (!ota_was_active) {
+                lcd2004_clear();
+                ota_was_active = true;
             }
-            vTaskDelay(pdMS_TO_TICKS(250));
+
+            // Always redraw the OTA screen (not only when dirty). Flash writes
+            // on Core 1 can corrupt a previous I2C frame; redrawing heals it.
+            ui_stub_refresh_display();
+
+            // 2 Hz during OTA — fewer I2C txns while SPI flash is busy
+            vTaskDelay(pdMS_TO_TICKS(500));
             continue;
+        }
+
+        if (ota_was_active) {
+            // Leaving OTA — clear once so leftover OTA glyphs don't linger
+            lcd2004_clear();
+            ota_was_active = false;
         }
 
         // ── Poll rotary encoder ──

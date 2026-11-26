@@ -9,7 +9,7 @@
  */
 typedef struct {
     // Active weld parameters (4-pulse system)
-    float p1;                    // Pulse 1 (ms) — always active, 5–50
+    float p1;                    // Pulse 1 (ms) — always active, 1–50
     float t;                     // Shared pause between pulses (ms), 0 = single pulse
     float p2;                    // Pulse 2 (ms), 0 = disabled
     float p3;                    // Pulse 3 (ms), 0 = disabled

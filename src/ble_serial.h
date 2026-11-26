@@ -14,7 +14,8 @@
  *   - STATUS (0x1236): READ/NOTIFY → binary status packet every ~500ms
  *   - CMD    (0x1237): WRITE → binary commands (load preset, reset, etc.)
  *
- * Safety: BLE cannot trigger weld — physical START button required.
+ * Safety: BLE cannot trigger a normal weld — physical START / AUTO contact required.
+ * Debug builds may enable continuous-pulse / MOSFET-hold diagnosis via authenticated CMD.
  */
 
 /**

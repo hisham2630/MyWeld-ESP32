@@ -67,6 +67,8 @@
 #define BLE_CMD_AUTH                0x06    // [pin: ASCII 4 digits + null = 5 bytes]
 #define BLE_CMD_CHANGE_PIN          0x07    // [new_pin: ASCII 4 digits + null = 5 bytes]
 #define BLE_CMD_REBOOT              0x08    // (no extra data) — reboot device
+#define BLE_CMD_CONTINUOUS_PULSE    0x09    // [enable: 0|1] — debug: repeat set pulse sequence
+#define BLE_CMD_MOSFET_HOLD         0x0A    // [enable: 0|1] — debug: hold MOSFET driver GPIO ON
 
 // ============================================================================
 // OTA Error / Status Codes

@@ -58,6 +58,23 @@ uint8_t ota_finish(void);
 void ota_abort(void);
 
 /**
+ * Mark OTA as pending (BEGIN queued, flash erase not finished yet).
+ * Makes ota_is_active() true immediately so welding/diag lock out.
+ */
+void ota_mark_pending(void);
+
+/**
+ * Request abort from another task (e.g. BLE disconnect while begin is running).
+ * Safe to call concurrently with ota_begin() — begin will abort itself on exit.
+ */
+void ota_request_abort(void);
+
+/**
+ * True if an abort was requested while begin/write was in flight.
+ */
+bool ota_abort_requested(void);
+
+/**
  * Get current OTA state.
  */
 ota_state_t ota_get_state(void);
@@ -68,7 +85,7 @@ ota_state_t ota_get_state(void);
 uint8_t ota_get_progress(void);
 
 /**
- * Check if OTA is currently in progress.
+ * Check if OTA is currently in progress (receiving, validating, or BEGIN pending).
  */
 bool ota_is_active(void);
 
