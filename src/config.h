@@ -272,7 +272,7 @@ typedef struct {
 // ============================================================================
 // BLE Configuration
 // ============================================================================
-#define BLE_DEVICE_NAME      "MyWeld"
+#define BLE_DEVICE_NAME      "MyWeld"  // Prefix; default advertises as MyWeld_XX:XX:XX (BT MAC)
 #define BLE_SERVICE_UUID     0x1234
 #define BLE_CHAR_PARAMS_UUID 0x1235
 #define BLE_CHAR_STATUS_UUID 0x1236
@@ -327,8 +327,8 @@ typedef struct {
 // ============================================================================
 #define FW_VERSION_MAJOR     1
 #define FW_VERSION_MINOR     0
-#define FW_VERSION_PATCH     89
-#define FW_VERSION_STRING    "1.0.89"
+#define FW_VERSION_PATCH     95
+#define FW_VERSION_STRING    "1.0.95"
 #define FW_BUILD_DATE        __DATE__
 #define FW_BUILD_TIME        __TIME__
 

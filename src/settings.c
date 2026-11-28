@@ -8,9 +8,11 @@
 #include "settings.h"
 #include "welding.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_timer.h"
+#include <stdio.h>
 #include <string.h>
 
 static const char *TAG = "Settings";
@@ -23,6 +25,18 @@ app_settings_t g_settings;
 static nvs_handle_t s_nvs_handle = 0;
 static esp_timer_handle_t s_save_timer = NULL;
 static bool s_dirty = false;
+static bool s_ble_name_needs_save = false;
+
+/** Default BLE name: MyWeld_XX:XX:XX from the last 3 BT MAC octets (15 chars max). */
+static void settings_fill_default_ble_name(char *buf, size_t buflen)
+{
+    uint8_t mac[6] = {0};
+    if (esp_read_mac(mac, ESP_MAC_BT) != ESP_OK) {
+        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    }
+    snprintf(buf, buflen, "%s_%02X:%02X:%02X",
+             BLE_DEVICE_NAME, mac[3], mac[4], mac[5]);
+}
 
 // Factory default presets (7 factory read-only + 13 user-customisable)
 // Factory presets: { name, p1, t, p2, p3, p4 }
@@ -71,8 +85,7 @@ static void settings_load_defaults(void)
     g_settings.adc_cal_voltage = 1.4070f;
     g_settings.adc_cal_protection = 1.0410f;
     g_settings.max_supercap_voltage = SUPERCAP_V_DEFAULT;
-    strncpy(g_settings.ble_name, BLE_DEVICE_NAME, sizeof(g_settings.ble_name) - 1);
-    g_settings.ble_name[sizeof(g_settings.ble_name) - 1] = '\0';
+    settings_fill_default_ble_name(g_settings.ble_name, sizeof(g_settings.ble_name));
     strncpy(g_settings.pin, PIN_DEFAULT, PIN_MAX_LEN - 1);
     g_settings.pin[PIN_MAX_LEN - 1] = '\0';
 }
@@ -104,6 +117,7 @@ static void settings_load_from_nvs(void)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "NVS namespace not found, using defaults");
         settings_load_defaults();
+        s_ble_name_needs_save = true;
         return;
     }
 
@@ -129,8 +143,12 @@ static void settings_load_from_nvs(void)
     //       via calibration_init() — not stored here anymore.
 
     size_t name_len = sizeof(g_settings.ble_name);
-    if (nvs_get_str(s_nvs_handle, "bleName", g_settings.ble_name, &name_len) != ESP_OK) {
-        strncpy(g_settings.ble_name, BLE_DEVICE_NAME, sizeof(g_settings.ble_name) - 1);
+    bool have_name = (nvs_get_str(s_nvs_handle, "bleName", g_settings.ble_name, &name_len) == ESP_OK);
+    // Missing name, or legacy factory default "MyWeld" → unique MAC-based name
+    if (!have_name || strcmp(g_settings.ble_name, BLE_DEVICE_NAME) == 0) {
+        settings_fill_default_ble_name(g_settings.ble_name, sizeof(g_settings.ble_name));
+        s_ble_name_needs_save = true;
+        ESP_LOGI(TAG, "BLE name defaulted to '%s'", g_settings.ble_name);
     }
 
     size_t pin_len = sizeof(g_settings.pin);
@@ -240,11 +258,12 @@ void settings_init(void)
     };
     esp_timer_create(&timer_args, &s_save_timer);
 
-    if (settings_sync_pulse_chain()) {
+    if (settings_sync_pulse_chain() || s_ble_name_needs_save) {
         settings_save();
+        s_ble_name_needs_save = false;
     }
 
-    ESP_LOGI(TAG, "Settings initialized");
+    ESP_LOGI(TAG, "Settings initialized (BLE name='%s')", g_settings.ble_name);
 }
 
 // ============================================================================

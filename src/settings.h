@@ -39,7 +39,7 @@ typedef struct {
     float max_supercap_voltage;  // Max charge voltage (V), range: SUPERCAP_V_MIN–SUPERCAP_V_MAX
 
     // BLE
-    char ble_name[32];           // BLE device name
+    char ble_name[32];           // BLE device name (default MyWeld_XX:XX:XX)
     char pin[PIN_MAX_LEN];       // Connection PIN (4 ASCII digits, null-terminated)
 } app_settings_t;
 

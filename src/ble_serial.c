@@ -118,6 +118,7 @@ static ble_ota_begin_t    s_ota_begin_payload;
 // Forward declarations
 static int gap_event_cb(struct ble_gap_event *event, void *arg);
 static void ota_queue_reset(void);
+static void ble_start_advertising(void);
 
 // ============================================================================
 // UUIDs (same as V1 — no change needed)
@@ -455,28 +456,10 @@ static int params_access_cb(uint16_t conn_handle, uint16_t attr_handle,
                 strncpy(g_settings.ble_name, p->ble_name, sizeof(g_settings.ble_name) - 1);
                 g_settings.ble_name[sizeof(g_settings.ble_name) - 1] = '\0';
 
-                // Update the GAP service name record
+                // Update the GAP service name record and re-advertise
                 ble_svc_gap_device_name_set(g_settings.ble_name);
-
-                // Re-apply advertising data so scanners see the new name immediately
-                // without requiring a device reboot.
                 ble_gap_adv_stop();
-                struct ble_hs_adv_fields fields = {0};
-                fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-                fields.name = (uint8_t *)g_settings.ble_name;
-                fields.name_len = strlen(g_settings.ble_name);
-                fields.name_is_complete = 1;
-                fields.uuids128 = (ble_uuid128_t[]) { svc_uuid };
-                fields.num_uuids128 = 1;
-                fields.uuids128_is_complete = 1;
-                ble_gap_adv_set_fields(&fields);
-
-                struct ble_gap_adv_params adv_params = {0};
-                adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
-                adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-                ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
-                                  &adv_params, gap_event_cb, NULL);
-
+                ble_start_advertising();
                 ESP_LOGI(TAG, "BLE device name updated to: '%s'", g_settings.ble_name);
             }
         }
@@ -1195,14 +1178,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             welding_diag_stop_all();
             ESP_LOGI(TAG, "BLE client disconnected, re-advertising");
             status_led_set_event(LED_EVT_BLE_DISCONNECTED);
-            // Re-start advertising
-            {
-                struct ble_gap_adv_params adv_params = {0};
-                adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
-                adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-                ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
-                                  &adv_params, gap_event_cb, NULL);
-            }
+            ble_start_advertising();
             break;
 
         case BLE_GAP_EVENT_MTU:
@@ -1238,33 +1214,57 @@ static void ble_host_task(void *param)
     nimble_port_freertos_deinit();
 }
 
-static void ble_on_sync(void)
+/**
+ * Start undirected advertising.
+ *
+ * Adv packet (31-byte limit): flags + 128-bit service UUID — required for the
+ * Android ScanFilter. Complete name goes in the scan response so longer defaults
+ * like "MyWeld_31:44:E5" (15 chars) still leave room for the UUID.
+ * (Flags 3 + name 17 + UUID 18 = 38 > 31 — packing both in ADV fails.)
+ */
+static void ble_start_advertising(void)
 {
-    // Set device name
     ble_svc_gap_device_name_set(g_settings.ble_name);
 
-    // Configure advertising data WITH service UUID for filtering
-    struct ble_hs_adv_fields fields = {0};
-    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.name = (uint8_t *)g_settings.ble_name;
-    fields.name_len = strlen(g_settings.ble_name);
-    fields.name_is_complete = 1;
+    struct ble_hs_adv_fields adv = {0};
+    adv.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    adv.uuids128 = (ble_uuid128_t[]) { svc_uuid };
+    adv.num_uuids128 = 1;
+    adv.uuids128_is_complete = 1;
 
-    // Advertise service UUID so the app can filter by it
-    fields.uuids128 = (ble_uuid128_t[]) { svc_uuid };
-    fields.num_uuids128 = 1;
-    fields.uuids128_is_complete = 1;
+    int rc = ble_gap_adv_set_fields(&adv);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_adv_set_fields failed: %d", rc);
+        return;
+    }
 
-    ble_gap_adv_set_fields(&fields);
+    struct ble_hs_adv_fields rsp = {0};
+    rsp.name = (uint8_t *)g_settings.ble_name;
+    rsp.name_len = strlen(g_settings.ble_name);
+    rsp.name_is_complete = 1;
+    rc = ble_gap_adv_rsp_set_fields(&rsp);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_adv_rsp_set_fields failed: %d", rc);
+        return;
+    }
 
-    // Start advertising
     struct ble_gap_adv_params adv_params = {0};
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
-                      &adv_params, gap_event_cb, NULL);
+    rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
+                           &adv_params, gap_event_cb, NULL);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_adv_start failed: %d", rc);
+        return;
+    }
 
-    ESP_LOGI(TAG, "BLE advertising as '%s' (Binary Protocol V2)", g_settings.ble_name);
+    ESP_LOGI(TAG, "BLE advertising as '%s' (UUID in ADV, name in scan rsp)",
+             g_settings.ble_name);
+}
+
+static void ble_on_sync(void)
+{
+    ble_start_advertising();
     boot_audio_on_ble_adv_ready();
 }
 
